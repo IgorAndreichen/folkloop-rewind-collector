@@ -42,16 +42,18 @@ class SqliteStore:
 class SupabaseStore:
     def __init__(self):
         self.url=os.environ['REWIND_SUPABASE_URL'].rstrip('/')
-        self.key=os.environ['REWIND_SUPABASE_SERVICE_KEY']
+        self.key=os.environ.get('REWIND_SUPABASE_SECRET_KEY') or os.environ['REWIND_SUPABASE_SERVICE_KEY']
         if not self.url.startswith('https://'):raise RuntimeError('HTTPS database endpoint required')
     def rpc(self,name,body):
-        request=urllib.request.Request(self.url+'/rest/v1/rpc/'+name,data=json.dumps(body).encode(),headers={'apikey':self.key,'Authorization':'Bearer '+self.key,'Content-Type':'application/json'},method='POST')
+        headers={'apikey':self.key,'Content-Type':'application/json'}
+        if self.key.startswith('eyJ'):headers['Authorization']='Bearer '+self.key
+        request=urllib.request.Request(self.url+'/rest/v1/rpc/'+name,data=json.dumps(body).encode(),headers=headers,method='POST')
         with urllib.request.urlopen(request,timeout=15) as response:return json.load(response)
     def claim(self,handle,client):return self.rpc('rewind_claim',dict(p_handle=handle,p_client=client))
     def update(self,handle,state):return self.rpc('rewind_update',dict(p_handle=handle,p_state=state))
     def lookup(self,handle):return self.rpc('rewind_lookup',dict(p_handle=handle))
 
 def configured_store():
-    if os.environ.get('REWIND_SUPABASE_URL') and os.environ.get('REWIND_SUPABASE_SERVICE_KEY'):return SupabaseStore()
+    if os.environ.get('REWIND_SUPABASE_URL') and (os.environ.get('REWIND_SUPABASE_SECRET_KEY') or os.environ.get('REWIND_SUPABASE_SERVICE_KEY')):return SupabaseStore()
     if os.environ.get('REWIND_LOCAL_ONLY')=='1':return SqliteStore(os.environ.get('REWIND_SQLITE_PATH','./.local-data/rewind.sqlite'))
     raise RuntimeError('Persistent report storage is not configured')
