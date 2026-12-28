@@ -2,7 +2,7 @@
 
 Private-key, server-to-server FastAPI service. The canonical source is the website repository's `services/rewind` directory. The deployment repository is a subtree mirror; change the canonical source and republish the subtree instead of forking the collection logic.
 
-Deploy this root on Vercel as a Python API service. The handler is `api/index.py`, with `vercel.json` routing and a 240-second maximum duration. `/health` is public; `/report` requires a shared server secret. Missing provider keys or persistent storage fails closed.
+Deploy this root on Vercel as a FastAPI service. `pyproject.toml` declares the dependencies and the `api.index:app` entrypoint; native FastAPI routing preserves `/health` and `/report`. `vercel.json` sets a 240-second maximum duration. `/health` is public; `/report` requires a shared server secret. Missing provider keys or persistent storage fails closed.
 
 Server environment variables:
 
