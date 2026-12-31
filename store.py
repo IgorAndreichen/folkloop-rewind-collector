@@ -3,7 +3,7 @@ import json, os, sqlite3, time, urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
-RESERVATION = .115
+RESERVATION = .16
 MAX_REPORTS = 500
 HOURLY_LIMIT = 3
 
