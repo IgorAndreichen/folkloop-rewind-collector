@@ -314,13 +314,14 @@ def read_stratified_replies(handle,end,deadline):
 # Cause found on 31 Dec 2026: the provider's SEARCH answer intermittently carries `views_count: null` on every row (the same query returns the counters a few
 # seconds later), while the single-post endpoint returns them reliably. A collection that hit such a moment had posts, likes and replies but no views,
 # and was then kept like that: every impression figure stayed "N/A" for every visitor. The counters are now taken from single-post lookups
-# (one billable item each, paced because the provider refuses bursts) for a sample of the originals, the strongest ones and a reply sample.
-REPAIR_VERSION='views-v3'
+# (one billable item each; paced, because the provider refuses bursts) for a sample of the originals, the strongest ones and a reply sample.
+# During a collection the lookups start as soon as the searches are done and run beside the remaining steps, so the report keeps flowing.
+REPAIR_VERSION='views-v4'
 REPAIR_MAX_ATTEMPTS=2
 REPAIR_RETRY_SECONDS=300
-REPAIR_SAMPLE_ORIGINALS=150
+REPAIR_SAMPLE_ORIGINALS=60
 REPAIR_LEADERS=10
-REPAIR_SAMPLE_REPLIES=40
+REPAIR_SAMPLE_REPLIES=24
 def needs_views_repair(report,now=None):
  """True when the saved report has posts but no view counters, and a repair may still be tried."""
  if not isinstance(report,dict) or not report.get('creativeCorpus'):return False
@@ -334,40 +335,55 @@ def stride_sample(items,limit):
  if len(items)<=limit:return list(items)
  return [items[int(i*len(items)/limit)] for i in range(limit)]
 
-def repair_missing_views(report,handle,deadline=None):
- """Fill in the view counters a saved report lacks from single-post lookups and rebuild the figures that depend on them. Returns the number of billable
- items. A counter the provider does not return stays unknown; a post of another account is never used."""
- deadline=deadline or time.monotonic()+150
- corpus=report.get('creativeCorpus') or [];by_id={p['id']:p for p in corpus if p.get('id')}
- candidates=sorted([p for p in corpus if p.get('views') is None and str(p.get('id','')).isdigit()],key=lambda p:(p.get('date') or '',p['id']))
+def plan_view_fetches(posts,replies):
+ """Which single-post lookups to make: the strongest posts (by likes), an even sample of the originals and an even sample of the replies."""
+ candidates=sorted([p for p in posts if p.get('views') is None and str(p.get('id','')).isdigit()],key=lambda p:(p.get('date') or '',p['id']))
  sample=stride_sample(candidates,REPAIR_SAMPLE_ORIGINALS);sample_ids={p['id'] for p in sample}
  leaders=[p for p in sorted(candidates,key=lambda p:-(p.get('likes') or 0)) if p['id'] not in sample_ids][:REPAIR_LEADERS]
- replies=[r for r in (report.get('replyEvidence') or []) if str(r.get('id','')).isdigit()]
- replies=stride_sample(replies,REPAIR_SAMPLE_REPLIES)
+ replies=stride_sample([r for r in replies if str(r.get('id','')).isdigit()],REPAIR_SAMPLE_REPLIES)
  wanted=[('post',p['id']) for p in leaders]+[('post',p['id']) for p in sample]+[('reply',r['id']) for r in replies]
+ return wanted,sample_ids
+
+def fetch_views(handle,wanted,deadline,workers=2):
+ """Single-post lookups, two at a time. Returns ({(kind,id):views},billed,failed). A post of another account is never used."""
  def fetch(item):
   kind,tid=item
-  if time.monotonic()>deadline-8:raise TimeoutError('repair deadline')
+  if time.monotonic()>deadline-5:raise TimeoutError('view lookup deadline')
   d=api('https://api.socialdata.tools/twitter/tweets/'+urllib.parse.quote(str(tid)),KEYS['social'],timeout=10)
   author=((d.get('user') or {}).get('screen_name') or '').lower()
   if str(d.get('id_str') or d.get('id') or '')!=str(tid) or author!=handle.lower():raise ValueError('Post identity could not be verified')
   return item,nonnegative(d.get('views_count'))
  views={};billed=0;failed=0
- with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+ with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
   for future in concurrent.futures.as_completed([pool.submit(fetch,i) for i in wanted]):
    try:
     item,value=future.result();billed+=1
     if value is not None:views[item]=value
    except Exception:failed+=1
+ return views,billed,failed
+
+def model_views(metrics,posts,replies,sample_ids=None):
+ """The annual impressions model of the report: originals at the average of the sampled originals, replies at the average of the sampled replies."""
+ normal=[p for p in posts if (p.get('id') in sample_ids if sample_ids else p.get('source','top')=='top') and p.get('views') is not None] or [p for p in posts if p.get('source','top')=='top' and p.get('views') is not None]
+ sampled=[r for r in replies if r.get('views') is not None]
+ pc,rc=metrics.get('posts'),metrics.get('replies')
+ if pc is not None and rc is not None and normal and sampled:
+  return round(pc*sum(p['views'] for p in normal)/len(normal)+rc*sum(p['views'] for p in sampled)/len(sampled))
+ return None
+
+def repair_missing_views(report,handle,deadline=None):
+ """Repair a SAVED report: fill in the counters it lacks from single-post lookups and rebuild the figures that depend on them. Returns the billable items."""
+ deadline=deadline or time.monotonic()+150
+ corpus=report.get('creativeCorpus') or [];by_id={p['id']:p for p in corpus if p.get('id')}
+ wanted,sample_ids=plan_view_fetches(corpus,report.get('replyEvidence') or [])
+ views,billed,failed=fetch_views(handle,wanted,deadline)
  for (kind,tid),value in views.items():
   if kind=='post' and tid in by_id:by_id[tid]['views']=value
- normal=[p for p in corpus if p['id'] in sample_ids and p.get('views') is not None] or [p for p in corpus if p.get('source','top')=='top' and p.get('views') is not None]
- reply_views=[v for (kind,_),v in views.items() if kind=='reply']
+ reply_samples=[dict(id=t,views=v) for (k,t),v in views.items() if k=='reply']
  metrics=report.setdefault('metrics',{})
- pc,rc=metrics.get('posts'),metrics.get('replies')
  if any(p.get('views') is not None for p in corpus):metrics['sampleViews']=sum(p['views'] for p in corpus if p.get('views') is not None)
- if pc is not None and rc is not None and normal and reply_views:
-  metrics['views']=round(pc*sum(p['views'] for p in normal)/len(normal)+rc*sum(reply_views)/len(reply_views))
+ total=model_views(metrics,corpus,reply_samples,sample_ids)
+ if total is not None:metrics['views']=total
  if any(p.get('views') is not None for p in corpus):
   for p in report.get('rankingCandidates') or []:
    if p.get('id') in by_id and by_id[p['id']].get('views') is not None:p['views']=by_id[p['id']]['views']
@@ -381,7 +397,7 @@ def repair_missing_views(report,handle,deadline=None):
  count_search_errors=any(e.get('source') in ['count','search'] for e in diagnostics.get('errors',[]) if isinstance(e,dict))
  report['complete']=bool(avail.get('counts')) and bool(avail.get('writing')) and metrics.get('views') is not None and not count_search_errors
  repair=report.get('repair') or {}
- report['repair']=dict(version=REPAIR_VERSION,attempts=repair.get('attempts',0)+1,at=dt.datetime.now(dt.timezone.utc).isoformat(),billedItems=billed,failedItems=failed,recoveredPosts=sum(1 for k in views if k[0]=='post'),recoveredReplies=len(reply_views),viewsUnavailable=metrics.get('views') is None)
+ report['repair']=dict(version=REPAIR_VERSION,attempts=repair.get('attempts',0)+1,at=dt.datetime.now(dt.timezone.utc).isoformat(),billedItems=billed,failedItems=failed,recoveredPosts=sum(1 for k in views if k[0]=='post'),recoveredReplies=len(reply_samples),viewsUnavailable=metrics.get('views') is None)
  return billed
 
 def live(handle,job):
@@ -495,6 +511,13 @@ def live(handle,job):
     if any(k=='replies' for k,_ in completed):partial['ready'][8]=True
     partial['diagnostics']=dict(costEstimate=round(count_calls*X_COUNT_PRICE+units*SOCIAL_ITEM_PRICE,5),seconds=round(time.monotonic()-job['started'],2),errors=errors.copy(),received=received.copy(),sampleOriginals=len(posts),sampleReplies=len(replyrows),officialCountCalls=count_calls,socialBilledItems=units)
     job['progress']='Building your report from live public data…';publish(job,partial,category)
+  # When the search answers carried no view counters (see above), the single-post lookups start now and run beside the remaining steps.
+  view_pool=view_future=None;view_sample=set()
+  if posts and not any(p.get('views') is not None for p in posts.values()):
+   wanted,view_sample=plan_view_fetches(list(posts.values()),list(replyrows.values()))
+   view_pool=concurrent.futures.ThreadPoolExecutor(max_workers=1)
+   view_future=view_pool.submit(fetch_views,handle,wanted,job['started']+DEADLINE_SECONDS+25)
+   job['progress']='Completing view counts…'
   # 240 original results + 140 reply results + 40 incoming + owner + 36 profiles plan $0.1514.
   # Reserve both incoming pages before profile requests; retain unknown reciprocity.
   all_candidates=interaction_people(posts,replyrows,handle,limit=None)
@@ -513,6 +536,18 @@ def live(handle,job):
   billed,missing=resolve_people(partial['people'],raw_profile_ids,max(0,MAX_SOCIAL_ITEMS-units),job['started']+DEADLINE_SECONDS)
   units+=billed
   if missing:errors.append(dict(source='people',message='Some public profiles are unavailable.',handles=missing))
+  if view_future is not None:
+   try:
+    fetched,view_billed,view_failed=view_future.result(timeout=max(1,job['started']+DEADLINE_SECONDS+30-time.monotonic()))
+    units+=view_billed
+    for (kind,tid),value in fetched.items():
+     target=posts.get(tid) if kind=='post' else replyrows.get(tid)
+     if target is not None:target['views']=value
+    partial['metrics']['views']=model_views(partial['metrics'],list(posts.values()),list(replyrows.values()),view_sample)
+    if partial['metrics']['views'] is not None:partial['ready'][1]=True
+    partial['viewLookups']=dict(billedItems=view_billed,failedItems=view_failed,posts=sum(1 for k in fetched if k[0]=='post'),replies=sum(1 for k in fetched if k[0]=='reply'))
+   except Exception as e:errors.append(dict(source='views',message=str(e)[:100]))
+   finally:view_pool.shutdown(wait=False,cancel_futures=True)
   # Keep previously observed leaders: search Top is not guaranteed to return maximum views.
   retain_known_posts(posts,previous_report,handle)
   enrich(partial,list(posts.values()))
