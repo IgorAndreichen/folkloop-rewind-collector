@@ -42,8 +42,14 @@ def cache_save(handle,report):
  temp=CACHE/(secrets.token_hex(12)+'.tmp')
  temp.write_text(json.dumps(payload));os.replace(temp,cache_path(handle))
 def api(url,key,timeout=14):
- req=urllib.request.Request(url,headers={'Authorization':'Bearer '+key,'Accept':'application/json'})
- with urllib.request.urlopen(req,timeout=timeout) as r:return json.load(r)
+ # SocialData answers 429 "Too many requests per second" (not billed) when several requests arrive together; wait briefly and ask again.
+ for attempt in range(5):
+  req=urllib.request.Request(url,headers={'Authorization':'Bearer '+key,'Accept':'application/json'})
+  try:
+   with urllib.request.urlopen(req,timeout=timeout) as r:return json.load(r)
+  except urllib.error.HTTPError as e:
+   if e.code!=429 or attempt==4:raise
+   time.sleep(0.4*(attempt+1)+secrets.randbelow(300)/1000)
 def picture(src):
  if not src:return None
  if not src.startswith('https://pbs.twimg.com/'):return None
@@ -303,6 +309,80 @@ def read_stratified_replies(handle,end,deadline):
    windows.append(dict(month=w['month'],start=w['lo'].isoformat(),endExclusive=w['hi'].isoformat(),quota=w['quota'],received=len(raw),selected=len(chosen)))
  allocations={m:sum(w['selected'] for w in windows if w['month']==m) for m in ['recent-month','previous-month']}
  return selected,dict(pages=len(plan),error='; '.join(errors) or None,limit=120,order='stratified-70-30',billableItems=billable,windows=windows,allocation=allocations,fromDate=recent_reply_start(end).date().isoformat(),toDate=(end-dt.timedelta(days=1)).date().isoformat())
+
+# --- Missing view counters -------------------------------------------------------------------------------------------------------------------
+# Cause found on 31 Dec 2026: the provider's SEARCH answer intermittently carries `views_count: null` on every row (the same query returns the counters a few
+# seconds later), while the single-post endpoint returns them reliably. A collection that hit such a moment had posts, likes and replies but no views,
+# and was then kept like that: every impression figure stayed "N/A" for every visitor. The counters are now taken from single-post lookups
+# (one billable item each, paced because the provider refuses bursts) for a sample of the originals, the strongest ones and a reply sample.
+REPAIR_VERSION='views-v3'
+REPAIR_MAX_ATTEMPTS=2
+REPAIR_RETRY_SECONDS=300
+REPAIR_SAMPLE_ORIGINALS=150
+REPAIR_LEADERS=10
+REPAIR_SAMPLE_REPLIES=40
+def needs_views_repair(report,now=None):
+ """True when the saved report has posts but no view counters, and a repair may still be tried."""
+ if not isinstance(report,dict) or not report.get('creativeCorpus'):return False
+ if (report.get('metrics') or {}).get('views') is not None:return False
+ repair=report.get('repair') or {}
+ if repair.get('attempts',0)>=REPAIR_MAX_ATTEMPTS:return False
+ last=parse_date(repair.get('at'))
+ return not (last and ((now or dt.datetime.now(dt.timezone.utc))-last).total_seconds()<REPAIR_RETRY_SECONDS)
+
+def stride_sample(items,limit):
+ if len(items)<=limit:return list(items)
+ return [items[int(i*len(items)/limit)] for i in range(limit)]
+
+def repair_missing_views(report,handle,deadline=None):
+ """Fill in the view counters a saved report lacks from single-post lookups and rebuild the figures that depend on them. Returns the number of billable
+ items. A counter the provider does not return stays unknown; a post of another account is never used."""
+ deadline=deadline or time.monotonic()+150
+ corpus=report.get('creativeCorpus') or [];by_id={p['id']:p for p in corpus if p.get('id')}
+ candidates=sorted([p for p in corpus if p.get('views') is None and str(p.get('id','')).isdigit()],key=lambda p:(p.get('date') or '',p['id']))
+ sample=stride_sample(candidates,REPAIR_SAMPLE_ORIGINALS);sample_ids={p['id'] for p in sample}
+ leaders=[p for p in sorted(candidates,key=lambda p:-(p.get('likes') or 0)) if p['id'] not in sample_ids][:REPAIR_LEADERS]
+ replies=[r for r in (report.get('replyEvidence') or []) if str(r.get('id','')).isdigit()]
+ replies=stride_sample(replies,REPAIR_SAMPLE_REPLIES)
+ wanted=[('post',p['id']) for p in leaders]+[('post',p['id']) for p in sample]+[('reply',r['id']) for r in replies]
+ def fetch(item):
+  kind,tid=item
+  if time.monotonic()>deadline-8:raise TimeoutError('repair deadline')
+  d=api('https://api.socialdata.tools/twitter/tweets/'+urllib.parse.quote(str(tid)),KEYS['social'],timeout=10)
+  author=((d.get('user') or {}).get('screen_name') or '').lower()
+  if str(d.get('id_str') or d.get('id') or '')!=str(tid) or author!=handle.lower():raise ValueError('Post identity could not be verified')
+  return item,nonnegative(d.get('views_count'))
+ views={};billed=0;failed=0
+ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+  for future in concurrent.futures.as_completed([pool.submit(fetch,i) for i in wanted]):
+   try:
+    item,value=future.result();billed+=1
+    if value is not None:views[item]=value
+   except Exception:failed+=1
+ for (kind,tid),value in views.items():
+  if kind=='post' and tid in by_id:by_id[tid]['views']=value
+ normal=[p for p in corpus if p['id'] in sample_ids and p.get('views') is not None] or [p for p in corpus if p.get('source','top')=='top' and p.get('views') is not None]
+ reply_views=[v for (kind,_),v in views.items() if kind=='reply']
+ metrics=report.setdefault('metrics',{})
+ pc,rc=metrics.get('posts'),metrics.get('replies')
+ if any(p.get('views') is not None for p in corpus):metrics['sampleViews']=sum(p['views'] for p in corpus if p.get('views') is not None)
+ if pc is not None and rc is not None and normal and reply_views:
+  metrics['views']=round(pc*sum(p['views'] for p in normal)/len(normal)+rc*sum(reply_views)/len(reply_views))
+ if any(p.get('views') is not None for p in corpus):
+  for p in report.get('rankingCandidates') or []:
+   if p.get('id') in by_id and by_id[p['id']].get('views') is not None:p['views']=by_id[p['id']]['views']
+  report['top']=sorted(corpus,key=lambda p:p['views'] if p.get('views') is not None else -1,reverse=True)[:5]
+  enrich(report,list(corpus))
+  report['creativeFeatures']=creative_analysis.analyze(corpus)
+  report['highlightShowcase']=creative_analysis.showcase(corpus,report['creativeFeatures'])
+ avail=report.setdefault('availability',{})
+ avail['impressions']=metrics.get('views') is not None
+ diagnostics=report.get('diagnostics') or {}
+ count_search_errors=any(e.get('source') in ['count','search'] for e in diagnostics.get('errors',[]) if isinstance(e,dict))
+ report['complete']=bool(avail.get('counts')) and bool(avail.get('writing')) and metrics.get('views') is not None and not count_search_errors
+ repair=report.get('repair') or {}
+ report['repair']=dict(version=REPAIR_VERSION,attempts=repair.get('attempts',0)+1,at=dt.datetime.now(dt.timezone.utc).isoformat(),billedItems=billed,failedItems=failed,recoveredPosts=sum(1 for k in views if k[0]=='post'),recoveredReplies=len(reply_views),viewsUnavailable=metrics.get('views') is None)
+ return billed
 
 def live(handle,job):
  try:

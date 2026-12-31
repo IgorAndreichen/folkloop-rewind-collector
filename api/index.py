@@ -26,7 +26,9 @@ def public_state(state):
     report=state.get('report')
     if report:
         fields=['profile','metrics','top','people','mentions','hours','words','interests','emoji','identity','conversationStyle','period','ready','creativeFeatures','highlightShowcase','complete','availability']
-        r={k:report[k] for k in fields if k in report}
+        if (report.get('repair') or {}).get('viewsUnavailable'):r_extra={'viewsUnavailable':True}
+        else:r_extra={}
+        r={k:report[k] for k in fields if k in report};r.update(r_extra)
         # Reinterpret saved reports without collecting or billing providers again.
         r['identity']=collector.report_analysis.portrait(report.get('metrics',{}),report.get('interests',[]),report.get('words',[]))
         r['conversationStyle']=collector.report_analysis.conversation_style(report.get('metrics',{}))
@@ -59,6 +61,44 @@ async def report_status(request:Request):
     if state is None:return JSONResponse({'error':'Report not found'},status_code=404)
     return JSONResponse(public_state(state),headers={'Cache-Control':'no-store'})
 
+REPAIRING=set()
+REPAIR_LOCK=threading.Lock()
+
+def repair_response(handle,saved):
+    with REPAIR_LOCK:
+        if handle in REPAIRING:
+            state=public_state(saved);state['cached']=True;return JSONResponse(state)
+        REPAIRING.add(handle)
+    initialize_collector()
+    report=copy.deepcopy(saved.get('report') or {})
+    # Record the try before it starts, so a second visitor does not start another one.
+    stamp=dict(saved);stamp['report']=copy.deepcopy(report)
+    stamp['report']['repair']={**(report.get('repair') or {}),'at':__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()}
+    try:store().update(handle,stamp)
+    except Exception:pass
+    updates=queue.Queue()
+    def work():
+        try:
+            collector.repair_missing_views(report,handle,time.monotonic()+150)
+            final=dict(saved);final['report']=report;final['done']=True
+            if report.get('complete'):final.pop('warning',None)
+            store().update(handle,final);updates.put(public_state(final))
+        except Exception:
+            updates.put(public_state(saved))
+        finally:
+            with REPAIR_LOCK:REPAIRING.discard(handle)
+            updates.put(None)
+    threading.Thread(target=work,daemon=True).start()
+    def stream():
+        yield json.dumps({'progress':'Completing missing view counts…'})+'\n'
+        while True:
+            try:item=updates.get(timeout=10)
+            except queue.Empty:
+                yield json.dumps({'progress':'Completing missing view counts…'})+'\n';continue
+            if item is None:break
+            yield json.dumps(item,separators=(',',':'))+'\n'
+    return StreamingResponse(stream(),media_type='application/x-ndjson',headers={'Cache-Control':'no-store','X-Accel-Buffering':'no'})
+
 @app.post('/report')
 async def report(request:Request):
     if not authorized(request):return JSONResponse({'error':'Unauthorized'},status_code=401)
@@ -73,7 +113,11 @@ async def report(request:Request):
     if not admission['admitted']:
         status=admission['status']
         if status in ['done','failed']:
-            state=public_state(admission.get('state',{}));state['cached']=True
+            saved=admission.get('state',{})
+            # A report saved without any view counters (the provider left them out) is completed from single-post lookups instead of staying "N/A" for good.
+            if status=='done' and collector.needs_views_repair(saved.get('report')) and os.environ.get('SOCIALDATA_API_KEY'):
+                return repair_response(handle,saved)
+            state=public_state(saved);state['cached']=True
             return JSONResponse(state)
         if status=='running':return JSONResponse({'pending':True,'progress':'This report is already being collected. Try opening it shortly.'},status_code=202)
         return JSONResponse({'error':'Too many new reports. Please try again later.'},status_code=429)
@@ -87,10 +131,20 @@ async def report(request:Request):
     def work():
         try:
             collector.live(handle,job)
+            # Counters the search left out are completed before the report is saved (see needs_views_repair).
+            if collector.needs_views_repair(job.get('report')):
+                try:collector.repair_missing_views(job['report'],handle,job['started']+collector.DEADLINE_SECONDS+60)
+                except Exception:pass
+                if job['report'].get('complete'):job.pop('warning',None)
             final=snapshot(job)
             store().update(handle,final);updates.put(public_state(final))
         except Exception:
             failure={'error':'Collection could not finish. Saved results remain available.'}
+            # Keep what was already saved: an error must not wipe the report.
+            try:
+                prior=store().lookup(handle) or {}
+                failure={**prior,**failure}
+            except Exception:pass
             try:store().update(handle,failure)
             except Exception:pass
             updates.put(failure)
