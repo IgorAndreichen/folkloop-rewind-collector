@@ -63,6 +63,15 @@ def enrich(report,posts=None):
     posts=[dict(id=k,date=v[0],views=v[1],likes=v[2],text=v[3]) for k,v in raw.items()]
    except (OSError,ValueError,KeyError,IndexError,TypeError):pass
  return report_analysis.analyze(report,posts)
+
+def retain_known_posts(posts,previous,handle):
+ """Retain observed leaders across refreshes, without transferring another account's posts."""
+ if previous.get('profile',{}).get('handle','').lower()!=handle.lower():return
+ for field in ['creativeCorpus','highlightShowcase','top']:
+  for p in previous.get(field,[]):
+   if not p.get('id') or not p.get('text') or not str(p.get('date','')).startswith(str(YEAR)) or p.get('target'):continue
+   if p['id'] not in posts:
+    retained=dict(p);retained['counterObservedAt']=p.get('counterObservedAt') or previous.get('collectedAt');posts[p['id']]=retained
 def saved():
  d=json.loads((DATA/'Folkloop-Rewind-wide-data.json').read_text());d.update(source='saved-demo',period=dict(fromDate='2026-01-01',toDate='2026-12-16',year=2026));d['metrics']=dict(views=1773636,posts=766,replies=84118,sampleLikes=18701,sampleViews=303057)
  posts=json.loads((DATA/'Rewind-UkrainianVapeM1-2026-monthly.json').read_text())['posts']
@@ -85,7 +94,7 @@ def simulate(job,delays):
   if stage=='counts':
    partial['metrics'].update(posts=data['metrics']['posts'],replies=data['metrics']['replies']);partial['hours']=data['hours'];partial['ready'][2]=partial['ready'][3]=True
   if stage in ['top','ordinary']:
-   for k in ['top','mentions','words','interests','emoji','identity','writing']:partial[k]=data[k]
+   for k in ['top','mentions','words','interests','emoji','identity','conversationStyle','writing']:partial[k]=data[k]
    for i in [4,5,6,7,9,10]:partial['ready'][i]=True
   if stage=='replies':
    partial['people']=data['people'];partial['metrics']=data['metrics'];partial['ready'][1]=partial['ready'][8]=True
@@ -411,9 +420,7 @@ def live(handle,job):
   units+=billed
   if missing:errors.append(dict(source='people',message='Some public profiles are unavailable.',handles=missing))
   # Keep previously observed leaders: search Top is not guaranteed to return maximum views.
-  for p in previous_report.get('top',[]):
-   if p.get('id') and str(p.get('date','')).startswith(str(YEAR)) and p['id'] not in posts:
-    retained=dict(p);retained['counterObservedAt']=p.get('counterObservedAt') or previous_report.get('collectedAt');posts[p['id']]=retained
+  retain_known_posts(posts,previous_report,handle)
   partial['top']=sorted(posts.values(),key=lambda p:p['views'] if p.get('views') is not None else -1,reverse=True)[:5]
   partial['replyEvidence']=[{k:p.get(k) for k in ['id','date','target','targetId']} for p in replyrows.values()]
   partial['creativeCorpus']=list(posts.values())
