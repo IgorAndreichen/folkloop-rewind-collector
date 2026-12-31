@@ -104,11 +104,26 @@ def simulate(job,delays):
 # Costs are planned from published tariffs; they are not a provider invoice.
 X_COUNT_PRICE=.01
 SOCIAL_ITEM_PRICE=.0002
-MAX_COST=.115
-MAX_SOCIAL_ITEMS=274
+MAX_COST=.16
+MAX_SOCIAL_ITEMS=500
 COUNT_SAMPLES={'posts':3,'replies':3}
 SOCIAL_PAGE_RESERVE=20
 DEADLINE_SECONDS=170
+
+def monthly_original_searches(start,end):
+ """One Top page per calendar month, clipped to the requested year/window."""
+ result=[];lo=start
+ while lo<end:
+  following=lo.replace(year=lo.year+1,month=1,day=1) if lo.month==12 else lo.replace(month=lo.month+1,day=1)
+  hi=min(following,end);result.append(('top',lo,hi));lo=hi
+ return list(reversed(result))
+
+def read_original_page(handle,lo,hi):
+ query=f'from:{handle} -filter:retweets -filter:replies since_time:{int(lo.timestamp())} until_time:{int(hi.timestamp())}'
+ data=api('https://api.socialdata.tools/twitter/search?'+urllib.parse.urlencode(dict(query=query,type='Top')),KEYS['social'],timeout=18)
+ if not isinstance(data.get('tweets'),list):raise ValueError('Provider returned no usable search response')
+ rows=data['tweets']
+ return rows[:SOCIAL_PAGE_RESERVE],dict(billableItems=max(1,len(rows)),received=len(rows),retainedLimit=SOCIAL_PAGE_RESERVE)
 
 def nonnegative(value):
  if isinstance(value,bool):return None
@@ -322,39 +337,38 @@ def live(handle,job):
    numbers=[r.get('tweet_count',r.get('post_count')) for r in rows]
    if len(rows)!=len(expected) or actual!=expected or any(type(v)!=int or v<0 for v in numbers):raise ValueError('Incomplete hourly statistics')
    return dict(kind=kind,estimate=sum(numbers)*weight/days,rows=rows,sampledDays=days)
-  midpoint=START+dt.timedelta(days=TOTAL//2)
   reply_lo=recent_reply_start(END);reply_meta={}
-  searches=[('top',START,END),('posts',START,END),('replies',reply_lo,END)]
+  monthly=monthly_original_searches(START,END)
+  searches=[('replies',reply_lo,END),*monthly]
   def search_task(t):
    kind,lo,hi=t
+   if time.monotonic()>=job['started']+DEADLINE_SECONDS-20:raise TimeoutError('Collection deadline reached before search')
    if kind=='replies':
     rows,meta=read_stratified_replies(handle,hi,job['started']+DEADLINE_SECONDS)
     return t,rows,meta
-   q=f'from:{handle} -filter:retweets '+('filter:replies' if kind=='replies' else '-filter:replies')+f' since_time:{int(lo.timestamp())} until_time:{int(hi.timestamp())}'
-   data=api('https://api.socialdata.tools/twitter/search?'+urllib.parse.urlencode(dict(query=q,type='Top' if kind=='top' else 'Latest')),KEYS['social'],timeout=18)
-   if not isinstance(data.get('tweets'),list):raise ValueError('Provider returned no usable search response')
-   return t,data['tweets'],None
-  # Seven count calls, two original pages and seven stratified reply pages, independently, without paid retries.
-  # A failed source does not hide already collected profile or writing.
+   return t,*read_original_page(handle,lo,hi)
+  # Twelve monthly Top pages only; no Latest page or paid automatic retries.
+  # Reply/photo quotas stay unchanged and all original-page reservations are made first.
   with concurrent.futures.ThreadPoolExecutor(max_workers=4) as xp,concurrent.futures.ThreadPoolExecutor(max_workers=3) as sp:
    futures={xp.submit(count_task,t):('count',t) for t in tasks};count_calls=len(tasks)
+   # Fetch the owner photo before queued monthly searches so slide one is not delayed.
+   futures[sp.submit(picture,u.get('profile_image_url_https'))]=('avatar',None)
    for t in searches:
     reservation=140 if t[0]=='replies' else SOCIAL_PAGE_RESERVE
     if units+reservation>MAX_SOCIAL_ITEMS:break
     # Reserve planned pages before launching parallel requests.
     units+=reservation
     futures[sp.submit(search_task,t)]=('search',t)
-   photo=sp.submit(picture,u.get('profile_image_url_https'))
-   futures[photo]=('avatar',None)
    for future in concurrent.futures.as_completed(futures):
-    category,t=futures[future]
+    category,t=futures[future];settled=False
     try:
      result=future.result()
      if category=='avatar':partial['profile']['avatar']=result or partial['profile'].get('avatar')
      elif category=='count':counts.append(result)
      else:
       t,rows,meta=result;units-=140 if t[0]=='replies' else SOCIAL_PAGE_RESERVE;units+=(meta.get('billableItems',len(rows)) if meta else max(1,len(rows)));kind,lo,hi=t
-      if meta:
+      settled=True
+      if kind=='replies' and meta:
        reply_meta=meta
        if meta.get('error'):errors.append(dict(source='search',kind=kind,message=meta['error']))
       completed.add((kind,lo.isoformat()));received[kind]=received.get(kind,0)+(meta.get('billableItems',len(rows)) if meta else len(rows))
@@ -372,7 +386,7 @@ def live(handle,job):
     except Exception as e:
      code=getattr(e,'code',None)
      errors.append(dict(source=category,kind=t[0] if t else '',message='HTTP '+str(code) if code else str(e)[:100]))
-     if category=='search':units-=140 if t[0]=='replies' else SOCIAL_PAGE_RESERVE
+     if category=='search' and not settled:units-=140 if t[0]=='replies' else SOCIAL_PAGE_RESERVE
     for kind,n in COUNT_SAMPLES.items():
      found=[x for x in counts if x['kind']==kind]
      if len(found)==n:partial['metrics'][kind]=round(sum(x['estimate'] for x in found))
@@ -391,7 +405,7 @@ def live(handle,job):
     # Build people from all readable replies, even where a view counter is absent.
     partial['people']=interaction_people(posts,replyrows,handle)
     partial['peopleCoverage']=dict(scope='observed-outgoing-replies-only',uniqueRecipients=len({p['target'].lower() for p in replyrows.values() if p.get('target') and p['target'].lower()!=handle.lower()}),rankedCandidates=len(partial['people']),originals=len(posts),replies=len(replyrows),ranked=True,limit=120,fromDate=reply_lo.date().isoformat(),toDate=(END-dt.timedelta(days=1)).date().isoformat(),collection=reply_meta,oldestReplyDate=min((p['date'] for p in replyrows.values()),default=None),newestReplyDate=max((p['date'] for p in replyrows.values()),default=None))
-    normal=[p for p in posts.values() if p['source']=='posts' and p['views'] is not None]
+    normal=[p for p in posts.values() if p['source']=='top' and p['views'] is not None]
     replysample=[p for p in replyrows.values() if p['views'] is not None]
     pc,rc=partial['metrics']['posts'],partial['metrics']['replies']
     if pc is not None and rc is not None and normal and replysample:
@@ -401,7 +415,7 @@ def live(handle,job):
     if any(k=='replies' for k,_ in completed):partial['ready'][8]=True
     partial['diagnostics']=dict(costEstimate=round(count_calls*X_COUNT_PRICE+units*SOCIAL_ITEM_PRICE,5),seconds=round(time.monotonic()-job['started'],2),errors=errors.copy(),received=received.copy(),sampleOriginals=len(posts),sampleReplies=len(replyrows),officialCountCalls=count_calls,socialBilledItems=units)
     job['progress']='Building your report from live public data…';publish(job,partial,category)
-  # 180 billable tweet results (140 replies, 40 originals) + owner + up to 36 profiles plan $0.1134; hard cap $0.115.
+  # 240 original results + 140 reply results + 40 incoming + owner + 36 profiles plan $0.1514.
   # Reserve both incoming pages before profile requests; retain unknown reciprocity.
   all_candidates=interaction_people(posts,replyrows,handle,limit=None)
   incoming,incoming_meta=read_incoming_replies(handle,profile.get('profileId',''),END,job['started']+DEADLINE_SECONDS,all_candidates) if units+40<=MAX_SOCIAL_ITEMS else ([],dict(billableItems=0,errors=['Budget limit'],coverage='not-read'))
@@ -421,6 +435,9 @@ def live(handle,job):
   if missing:errors.append(dict(source='people',message='Some public profiles are unavailable.',handles=missing))
   # Keep previously observed leaders: search Top is not guaranteed to return maximum views.
   retain_known_posts(posts,previous_report,handle)
+  enrich(partial,list(posts.values()))
+  partial['metrics']['sampleLikes']=sum(p['likes'] for p in posts.values() if p.get('likes') is not None) if any(p.get('likes') is not None for p in posts.values()) else None
+  partial['metrics']['sampleViews']=sum(p['views'] for p in posts.values() if p.get('views') is not None) if any(p.get('views') is not None for p in posts.values()) else None
   partial['top']=sorted(posts.values(),key=lambda p:p['views'] if p.get('views') is not None else -1,reverse=True)[:5]
   partial['replyEvidence']=[{k:p.get(k) for k in ['id','date','target','targetId']} for p in replyrows.values()]
   partial['creativeCorpus']=list(posts.values())
@@ -429,11 +446,12 @@ def live(handle,job):
   partial['rankingCandidates']=[{k:p.get(k) for k in ['id','date','views','likes','replyCount','repostCount','quoteCount','bookmarkCount']} for p in posts.values()]
   partial['diagnostics']=dict(costEstimate=round(count_calls*X_COUNT_PRICE+units*SOCIAL_ITEM_PRICE,5),seconds=round(time.monotonic()-job['started'],2),errors=errors,received=received,sampleOriginals=len(posts),sampleReplies=len(replyrows),officialCountCalls=count_calls,socialBilledItems=units,peoplePhotos=sum(bool(p['avatar']) for p in partial['people']))
   # Mark collection finished, with unknown fields visibly unknown instead of a stuck player.
+  partial['originalCoverage']=dict(version='monthly-top-v1',monthlyPageLimit=20,latestPageLimit=0,uniquePosts=len(posts),windows=[dict(fromDate=lo.date().isoformat(),endExclusive=hi.date().isoformat(),complete=('top',lo.isoformat()) in completed) for _,lo,hi in monthly])
   partial['ranking']=dict(order='views-desc',scope='collected-posts')
-  partial['impressionModel']=dict(replyViewsSamplePeriod=partial['peopleCoverage'],note='Annual reply views are modeled from the recent two-month reply sample; this does not measure annual impressions directly.')
+  partial['impressionModel']=dict(originalSample='monthly-top-search',replyViewsSamplePeriod=partial['peopleCoverage'],note='Annual impressions are modeled from monthly Top original candidates and recent replies. Top search is popularity-selected, not a representative sample; this is not measured annual impressions.')
   partial['availability']=dict(counts=len(counts)==sum(COUNT_SAMPLES.values()),writing=bool(posts),impressions=partial['metrics']['views'] is not None,people=bool(partial['people']))
   partial['ready']=[True]*12
-  partial['complete']=len(counts)==sum(COUNT_SAMPLES.values()) and len(completed)==3 and bool(posts) and partial['metrics']['views'] is not None and not any(e['source'] in ['count','search'] for e in errors)
+  partial['complete']=len(counts)==sum(COUNT_SAMPLES.values()) and len(completed)==len(searches) and bool(posts) and partial['metrics']['views'] is not None and not any(e['source'] in ['count','search'] for e in errors)
   job['report']=partial;job['done']=True
   job['events'].append(dict(stage='complete' if partial['complete'] else 'partial',seconds=round(time.monotonic()-job['started'],3),ready=[True]*12))
   if partial['complete']:cache_save(handle,partial)

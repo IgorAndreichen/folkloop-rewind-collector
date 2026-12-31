@@ -63,7 +63,7 @@ class CollectorTests(unittest.TestCase):
   with patch.object(collector,'KEYS',{'x':'test','social':'test'}),patch.object(collector,'api',side_effect=api),patch.object(collector,'picture',return_value=None),patch.object(collector,'cache_get',return_value=None),patch.object(collector,'cache_save'),patch.object(collector,'portrait_cache',return_value={}):
    job=dict(started=time.monotonic(),events=[],_on_publish=lambda j:stages.append(j['report']['ready'].copy()))
    collector.live('Example',job)
-   self.assertNotIn('error',job);self.assertTrue(job['done']);self.assertTrue(job['report']['complete']);self.assertTrue(stages[0][0]);self.assertFalse(stages[0][1]);self.assertLessEqual(job['report']['diagnostics']['costEstimate'],.115)
+   self.assertNotIn('error',job);self.assertTrue(job['done']);self.assertTrue(job['report']['complete']);self.assertTrue(stages[0][0]);self.assertFalse(stages[0][1]);self.assertLessEqual(job['report']['diagnostics']['costEstimate'],.16)
  def test_missing_zero_and_budget_boundaries(self):
   import collector
   self.assertIsNone(collector.nonnegative(None));self.assertEqual(collector.nonnegative(0),0)
