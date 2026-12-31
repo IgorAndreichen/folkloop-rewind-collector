@@ -80,8 +80,8 @@ def repair_response(handle,saved):
     def work():
         try:
             collector.repair_missing_views(report,handle,time.monotonic()+150)
-            final=dict(saved);final['report']=report;final['done']=True
-            if report.get('complete'):final.pop('warning',None)
+            final=dict(saved);final['report']=report
+            if report.get('complete'):final.pop('warning',None);final.pop('error',None);final['done']=True
             store().update(handle,final);updates.put(public_state(final))
         except Exception:
             updates.put(public_state(saved))
@@ -115,7 +115,7 @@ async def report(request:Request):
         if status in ['done','failed']:
             saved=admission.get('state',{})
             # A report saved without any view counters (the provider left them out) is completed from single-post lookups instead of staying "N/A" for good.
-            if status=='done' and collector.needs_views_repair(saved.get('report')) and os.environ.get('SOCIALDATA_API_KEY'):
+            if status in ['done','failed'] and collector.needs_views_repair(saved.get('report')) and os.environ.get('SOCIALDATA_API_KEY'):
                 return repair_response(handle,saved)
             state=public_state(saved);state['cached']=True
             return JSONResponse(state)
@@ -131,11 +131,6 @@ async def report(request:Request):
     def work():
         try:
             collector.live(handle,job)
-            # Counters the search left out are completed before the report is saved (see needs_views_repair).
-            if collector.needs_views_repair(job.get('report')):
-                try:collector.repair_missing_views(job['report'],handle,job['started']+collector.DEADLINE_SECONDS+60)
-                except Exception:pass
-                if job['report'].get('complete'):job.pop('warning',None)
             final=snapshot(job)
             store().update(handle,final);updates.put(public_state(final))
         except Exception:
