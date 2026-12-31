@@ -1,6 +1,6 @@
 """Deterministic local analysis of already collected public writing. No network/LLM."""
-import collections, datetime as dt, re, unicodedata
-VERSION = 'writing-v1'
+import collections, datetime as dt, math, re, unicodedata
+VERSION = 'writing-v2'
 STOP = set('a an the this these those with that what your yours you just from more about like some already when where still into than actually back even will after they another have has had around need there here everything keep through before every much most same right them been https http www com and for are was were its it not but all our out can could would should how who why which also only very really their then too now get got let one two any each other over under again because make made way going want know think well'.split())
 # Count posts containing a theme, not repeated keywords within a single post.
 TOPICS = [
@@ -45,18 +45,22 @@ PORTRAIT_TITLES = {
  'Daily life':'Everyday Storyteller', 'Art and design':'Creative Mind',
 }
 
-def portrait(metrics,topics,words):
+def conversation_style(metrics):
  posts,replies=metrics.get('posts'),metrics.get('replies')
- valid=lambda n:isinstance(n,(int,float)) and not isinstance(n,bool)
+ valid=lambda n:isinstance(n,(int,float)) and not isinstance(n,bool) and math.isfinite(n) and n>=0
  if valid(posts) and valid(replies) and replies>posts and replies>0:
   title='Conversation Keeper';description='You wrote more replies than original posts, keeping the conversation going.';evidence=['Replies outnumber original posts']
  elif valid(posts) and valid(replies) and posts>replies and posts>0:
   title='Original Voice';description='You published more original posts than replies, sharing your own ideas.';evidence=['Original posts outnumber replies']
- elif topics:
-  title=PORTRAIT_TITLES.get(topics[0]['label'],'Original Voice');description='You keep coming back to '+topics[0]['label']+'.';evidence=['Your recurring interests']
  else:return None
- if topics:evidence.append('Topics: '+', '.join(t['label'] for t in topics[:3]))
  return dict(title=title,description=description,evidence=evidence)
+
+def portrait(metrics,topics,words):
+ for topic in topics:
+  label=topic.get('label') if isinstance(topic,dict) else topic
+  if label in PORTRAIT_TITLES:
+   return dict(title=PORTRAIT_TITLES[label],description='You keep coming back to '+label+'.',evidence=['Topics: '+', '.join(t.get('label','') if isinstance(t,dict) else t for t in topics[:3])])
+ return None
 
 def analyze(report,posts):
  rows=[];seen=set()
@@ -83,4 +87,5 @@ def analyze(report,posts):
      topicMethod='Local keyword matches per distinct post; at least two posts per theme.',
      wordCounts=[list(x) for x in wc.most_common(6)],emojiCounts=[list(x) for x in ec.most_common(4)]))
  report['identity']=portrait(report.get('metrics',{}),topics,words)
+ report['conversationStyle']=conversation_style(report.get('metrics',{}))
  return report

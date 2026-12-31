@@ -25,8 +25,11 @@ def public_state(state):
     result={k:state[k] for k in ['done','error','warning','progress','cached'] if k in state}
     report=state.get('report')
     if report:
-        fields=['profile','metrics','top','people','mentions','hours','words','interests','emoji','identity','period','ready','creativeFeatures','highlightShowcase','complete','availability']
+        fields=['profile','metrics','top','people','mentions','hours','words','interests','emoji','identity','conversationStyle','period','ready','creativeFeatures','highlightShowcase','complete','availability']
         r={k:report[k] for k in fields if k in report}
+        # Reinterpret saved reports without collecting or billing providers again.
+        r['identity']=collector.report_analysis.portrait(report.get('metrics',{}),report.get('interests',[]),report.get('words',[]))
+        r['conversationStyle']=collector.report_analysis.conversation_style(report.get('metrics',{}))
         r['peopleCoverage']={k:report.get('peopleCoverage',{}).get(k) for k in ['fromDate','toDate']}
         r['people']=[{k:p.get(k) for k in ['handle','displayName','avatar','name']} for p in report.get('people',[])]
         r['creativeCorpus']=[{k:p.get(k) for k in ['id','views','likes','replyCount','repostCount','quoteCount','bookmarkCount']} for p in report.get('creativeCorpus',[])]
